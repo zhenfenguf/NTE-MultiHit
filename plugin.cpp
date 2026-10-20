@@ -35,7 +35,7 @@ namespace {
 constexpr char kPanelTitle[] = "多重打击";
 constexpr char kEnableLabel[] = "启用多重打击";
 constexpr char kMultiplierLabel[] = "每次结算几次（2-100）";
-constexpr char kFallbackVersion[] = "1.0.0";
+constexpr char kFallbackVersion[] = "1.1.0";
 constexpr char kFallbackHint[] = "建议倍率控制在50以下，超过可能造成卡顿、被服务器踢等异象";
 
 // 倍率上限 100：实测 50 安全、200 会被服务端踢下线（AI接手文件 §9.29）。
@@ -45,8 +45,32 @@ constexpr std::uint32_t kDefaultMultiplier = 50U;
 
 constexpr char kSymbolBurst[] = "nte.multi-hit.burst";
 constexpr char kSymbolGate[] = "nte.multi-hit.gate";
+constexpr char kSymbolGWorld[] = "ue5.GWorld";
 constexpr char kModuleName[] = "HTGame.exe";
 constexpr char kSectionName[] = ".text";
+
+// ——— 方向过滤（2026-10-20 移植自工具箱 0.11.0）———
+// 症状（用户报的 bug）：burst 对「谁打谁」不敏感 ⇒ 敌人打我的伤害也被放大。
+// 判据（由 120 条现场抓包 + 反汇编定死）：
+//   burst(a=rcx, b=rdx, c=r8, ...) 里 `mov rbx,[rdx+0xa8]` ⇒ b 是本次结算的「施放者对象」，
+//   *(b+0xa8) 是施放者所属 Pawn；burst 把 rbx 原样作为 gate 的第 2 个参数传下去。
+//   实测：我方三个角色各自对应固定的 b，*(b+0xa8) 恒等于本地玩家 Pawn；
+//         敌人打我的结算走另外几个 b，*(b+0xa8) 是敌人 Pawn（≠ 本地 Pawn）。
+//   ⇒ 只有 *(b+0xa8) == 本地 Pawn 才放大；其余（含敌人打我）走游戏原本逻辑。
+//   ⚠️ 认不出本地 Pawn 时**不放大** —— 宁可少放大，绝不放大敌人。
+constexpr std::ptrdiff_t kCauserPawnOffset = 0xa8;
+
+// GWorld 解析链（Profile 的 world.chain，与 acli.py 实测一致）：
+//   GWorld(+0x230) -> GameInstance(+0x38) -> LocalPlayers.data -> [0]
+//        -> LocalPlayer(+0x30) -> PlayerController(+0x308) -> Pawn
+constexpr std::ptrdiff_t kWorldToGameInstance = 0x230;
+constexpr std::ptrdiff_t kGameInstanceToLocalPlayers = 0x38;
+constexpr std::ptrdiff_t kLocalPlayerToController = 0x30;
+constexpr std::ptrdiff_t kControllerToPawn = 0x308;
+
+// GWorld 符号解析：rip-rel32, offset=3, instructionSize=7（见 Profile）。
+constexpr std::size_t kGWorldDispOffset = 3;
+constexpr std::size_t kGWorldInstrSize = 7;
 
 // burst 与 gate 都是 5 参数原生函数：x64 下前 4 个走 rcx/rdx/r8/r9，第 5 个在 [rsp+0x28]
 // （反汇编逐条核对过：burst 读 [rsp+0x90]、gate 读 [rbp+0x7f]，换算后都是入口 +0x28）。
@@ -67,6 +91,12 @@ struct Context final {
 
     std::atomic<int> enabled{0};
     std::atomic<std::uint32_t> multiplier{kDefaultMultiplier};
+
+    // 本地玩家 Pawn（每帧在 Update 里刷新；0 = 认不出）。只供方向过滤读。
+    std::atomic<std::uintptr_t> local_pawn{0};
+    // GWorld 的「存储地址」（符号命中的那条 mov 指令所在处，再 +7+disp 得到变量地址）。
+    std::uintptr_t gworld_slot{};
+    std::atomic<std::uint64_t> skipped_foreign{};   // 因方向过滤跳过的敌方结算次数
 
     int window_open{1};
     char status[192]{"正在等待游戏模块…"};
@@ -98,6 +128,59 @@ bool Amplifying() noexcept {
            (g_context != nullptr && g_context->enabled.load(std::memory_order_relaxed) != 0);
 }
 
+// ——— 方向过滤用的只读小工具（全部 SEH 保护）———
+
+template <typename T>
+bool ReadValue(const void* address, T& value) noexcept {
+    if (address == nullptr) return false;
+    __try {
+        std::memcpy(&value, address, sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::uintptr_t ReadPtr(const std::uintptr_t base, const std::ptrdiff_t offset) noexcept {
+    if (base == 0) return 0;
+    std::uintptr_t value = 0;
+    return ReadValue(reinterpret_cast<const void*>(base + offset), value) ? value : 0;
+}
+
+// 本次结算的施放者 Pawn（burst 参数 b 的 +0xa8）。只读。
+std::uintptr_t CauserPawn(const void* causer) noexcept {
+    return ReadPtr(reinterpret_cast<std::uintptr_t>(causer), kCauserPawnOffset);
+}
+
+// 本地玩家 Pawn（Update 每帧刷新进 local_pawn）。0 = 认不出。
+std::uintptr_t LocalPawnNow() noexcept {
+    return g_context != nullptr ? g_context->local_pawn.load(std::memory_order_relaxed) : 0;
+}
+
+// ★ 方向判据：这一击是不是「我自己打出去的」。认不出本地 Pawn ⇒ false（不放大）。
+bool IsOwnHit(const void* causer) noexcept {
+    const std::uintptr_t pawn = LocalPawnNow();
+    if (pawn == 0) return false;
+    return CauserPawn(causer) == pawn;
+}
+
+// 沿 GWorld 链取本地 Pawn：GWorld -> GI -> LocalPlayers[0] -> PC -> Pawn。
+// 任何一环读失败都返回 0（调用方据此不放大）。只读，不调用任何宿主服务。
+std::uintptr_t ResolveLocalPawn(const std::uintptr_t gworld_slot) noexcept {
+    if (gworld_slot == 0) return 0;
+    const std::uintptr_t world = ReadPtr(gworld_slot, 0);
+    if (world == 0) return 0;
+    const std::uintptr_t game_instance = ReadPtr(world, kWorldToGameInstance);
+    if (game_instance == 0) return 0;
+    const std::uintptr_t players_data = ReadPtr(game_instance, kGameInstanceToLocalPlayers);
+    if (players_data == 0) return 0;
+    const std::uintptr_t local_player = ReadPtr(players_data, 0);  // LocalPlayers.data[0]
+    if (local_player == 0) return 0;
+    const std::uintptr_t controller = ReadPtr(local_player, kLocalPlayerToController);
+    if (controller == 0) return 0;
+    return ReadPtr(controller, kControllerToPawn);
+}
+
 // ——— detour ———
 
 void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
@@ -105,7 +188,16 @@ void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
     if (context == nullptr || context->burst_original == nullptr) return nullptr;
 
     void* const result = context->burst_original(a, b, c, d, e);  // 先按游戏原本的语义走一次
-    if (!Amplifying()) return result;
+
+    // ★ 方向过滤：只重放「我自己打出去的」结算。
+    //   敌人打我时 b 是敌方对象、*(b+0xa8) 是敌人 Pawn ⇒ own=false ⇒ 原样返回，伤害不放大。
+    const bool own = IsOwnHit(b);
+    if (!(Amplifying() && own)) {
+        if (!own && context->enabled.load(std::memory_order_relaxed) != 0) {
+            context->skipped_foreign.fetch_add(1U, std::memory_order_relaxed);
+        }
+        return result;
+    }
 
     // 重放期间持回调租约：热重载/卸载时宿主会等我们退出，不会把代码页从脚下拆掉。
     AnomalyGenerationHandleV1 lease{};
@@ -133,13 +225,20 @@ void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
 }
 
 // gate 是 burst 的节流判定：返回 0 会让 burst 开头的 `je` 直接退出。
-// 只有在我们放大时（含自己的重放）才恒返回 1 —— 也就是 Tokky 那句"门控返回 1"；
-// 关掉开关时原样转发，保证"关闭 == 游戏原样"。
-void* ANOMALY_CALL GateDetour(void* a, void* b, void* c, void* d, void* e) {
-    if (Amplifying()) return reinterpret_cast<void*>(static_cast<std::intptr_t>(1));
+// 参数顺序是 gate(a, X, b, c, e)，其中 X = *(b+0xa8) —— 就是 burst 传进来的「施放者 Pawn」
+// （0x768300F `mov rbx,[rdx+0xa8]` → 0x768304D `mov rdx,rbx` 实证）。
+// ★ 只有「这一击是我打出去的」（或我们自己的重放）才恒返回 1；
+//   敌人打我的那一击原样转发给游戏自己的门控 —— 否则会绕过敌人的节流判定，反而把敌人伤害改强。
+void* ANOMALY_CALL GateDetour(void* a, void* causer_pawn, void* b, void* c, void* e) {
     Context* const context = g_context;
+    const std::uintptr_t pawn = LocalPawnNow();
+    const bool own = pawn != 0 && reinterpret_cast<std::uintptr_t>(causer_pawn) == pawn;
+    if (own && (t_replaying ||
+                (context != nullptr && context->enabled.load(std::memory_order_relaxed) != 0))) {
+        return reinterpret_cast<void*>(static_cast<std::intptr_t>(1));
+    }
     if (context != nullptr && context->gate_original != nullptr) {
-        return context->gate_original(a, b, c, d, e);
+        return context->gate_original(a, causer_pawn, b, c, e);
     }
     return reinterpret_cast<void*>(static_cast<std::intptr_t>(1));
 }
@@ -286,10 +385,22 @@ void Release(Context& context) noexcept {
     context.gate_hook = {};
     context.burst_original = nullptr;
     context.gate_original = nullptr;
+    context.gworld_slot = 0;
+    context.local_pawn.store(0, std::memory_order_relaxed);
 }
 
 void SetStatus(Context& context, const char* text) noexcept {
     std::snprintf(context.status, sizeof(context.status), "%s", text);
+}
+
+// GWorld 符号命中在一条 `mov rbx,[rip+disp32]` 上（7 字节）。
+// 真正的「全局变量地址」= 指令地址 + 7 + disp32，不是指令地址本身。
+// rip-rel32 特征码对 GWorld 没有 addend（Profile 里 addend 缺省为 0），所以这里自己解 disp。
+std::uintptr_t GWorldSlotFrom(const std::uintptr_t instruction) noexcept {
+    if (instruction == 0) return 0;
+    std::int32_t disp = 0;
+    if (!ReadValue(reinterpret_cast<const void*>(instruction + kGWorldDispOffset), disp)) return 0;
+    return instruction + kGWorldInstrSize + static_cast<std::uintptr_t>(static_cast<std::intptr_t>(disp));
 }
 
 // 解析 + 挂钩。失败时保持惰性，把原因留在面板上。
@@ -305,6 +416,10 @@ void Arm(Context& context) noexcept {
         SetStatus(context, "未找到游戏函数：Profile 缺少 nte.multi-hit.* 符号，或游戏已更新导致特征码失效");
         return;
     }
+
+    // GWorld 只影响「能不能认出本地 Pawn」＝方向过滤能否生效。
+    // 解析失败不阻止挂钩：此时 IsOwnHit 恒 false ⇒ 不放大（fail-safe，绝不放大敌人）。
+    context.gworld_slot = GWorldSlotFrom(ResolveSymbol(context, kSymbolGWorld));
 
     NativeFn burst_original = nullptr;
     NativeFn gate_original = nullptr;
@@ -436,10 +551,23 @@ void ANOMALY_CALL Unload(void* plugin_context) {
 void ANOMALY_CALL Update(void* plugin_context, double /*delta_seconds*/) {
     auto* context = static_cast<Context*>(plugin_context);
     if (context == nullptr) return;
+
+    // ★ 每帧刷新本地 Pawn（方向过滤的唯一依据）。纯只读，不调用宿主服务。
+    //   detour 里不能做这条链（可能在别的线程/重入），所以缓存到这里。
+    if (context->gworld_slot != 0) {
+        context->local_pawn.store(ResolveLocalPawn(context->gworld_slot),
+                                  std::memory_order_relaxed);
+    }
+
     if (context->burst_original != nullptr && context->gate_original != nullptr) {
-        std::snprintf(context->status, sizeof(context->status), "已就绪   放大 %llu 次 / 追加结算 %llu 次",
+        const bool has_pawn = context->local_pawn.load(std::memory_order_relaxed) != 0;
+        std::snprintf(context->status, sizeof(context->status),
+                      "%s   放大 %llu 次 / 追加结算 %llu 次 / 跳过敌方 %llu 次",
+                      has_pawn ? "已就绪" : "已就绪（未认出角色：不会放大，站到游戏里即可）",
                       static_cast<unsigned long long>(context->bursts.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(context->replays.load(std::memory_order_relaxed)));
+                      static_cast<unsigned long long>(context->replays.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(
+                          context->skipped_foreign.load(std::memory_order_relaxed)));
         return;
     }
     const std::uint64_t now = GetTickCount64();

@@ -4,9 +4,30 @@
 
 **Anomaly 插件 · 为《异环》(Neverness To Everness) 提供「倍攻」效果**
 
-版本 `1.0.0`　·　插件 ID `anomaly.builtin.multi-hit-mini`　·　许可 [AGPL-3.0-only](https://www.gnu.org/licenses/agpl-3.0.html)
+版本 `1.1.0`　·　插件 ID `anomaly.builtin.multi-hit-mini`　·　许可 [AGPL-3.0-only](https://www.gnu.org/licenses/agpl-3.0.html)
 
 </div>
+
+---
+
+## 1.1.0 更新
+
+**修复：敌人打你的伤害不再被放大。**
+
+此前「谁打谁」是不区分的 —— 敌人对你的伤害同样被放大。现在只放大**你自己打出去**的结算。
+判据来自实测：命中结算函数 `burst` 的第 2 个参数是本次结算的「施放者对象」，其 `+0xa8`
+字段是施放者所属的角色 Pawn；只有它等于本地玩家 Pawn 时才放大。门控 `gate` 同步收窄
+（此前无条件放行会**绕过敌人的节流判定**，反而可能把敌人伤害改强）。
+
+认不出本地角色时**不放大**（fail-safe）—— 宁可少放大，绝不放大敌人。
+
+状态行新增计数，便于确认过滤在工作：
+
+```text
+已就绪   放大 N 次 / 追加结算 N 次 / 跳过敌方 N 次
+```
+
+「跳过敌方」就是你挨打时被正确放过的次数。详见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -15,6 +36,8 @@
 一次命中结算，被**按同一组参数重复执行多次** —— 也就是俗称的「倍攻」。
 
 倍率设成 N，一次结算就跑 N 次：小怪原本要两下、三下才倒，装上以后一下就能解决。
+
+**方向过滤（1.1.0）**：只放大你对敌人的伤害，敌人打你的伤害保持普通。
 
 | 倍率 | 实测表现 |
 | --- | --- |
@@ -38,11 +61,11 @@
 ### 2. 放入插件目录
 
 宿主默认从 **`<游戏目录>\HT\Binaries\Win64\Anomaly\plugins\`** 加载插件 —— 也就是
-`HTGame.exe` 同级目录下的 `Anomaly\plugins`。把整个 `MultiHit-1.0.0` 文件夹放进去即可：
+`HTGame.exe` 同级目录下的 `Anomaly\plugins`。把整个 `MultiHit-1.1.0` 文件夹放进去即可：
 
 ```text
 <游戏目录>\HT\Binaries\Win64\Anomaly\plugins\
-  MultiHit-1.0.0\
+  MultiHit-1.1.0\
     manifest.json
     plugin.dll
     （其余文件可选，宿主只按 manifest 里声明的 entry 找 dll）
@@ -133,7 +156,8 @@
 | --- | --- |
 | `正在等待游戏模块…` / `等待宿主服务就绪…` | 启动中，正常，稍等即可 |
 | `已就绪（burst=0x… gate=0x…）` | **一切正常**：Profile 读到了、特征码匹配上了、两个钩子都装好了 |
-| `已就绪   放大 N 次 / 追加结算 N 次` | 正在工作，显示累计放大次数 |
+| `已就绪   放大 N 次 / 追加结算 N 次 / 跳过敌方 N 次` | 正在工作。「跳过敌方」= 你挨打时被正确放过的次数 |
+| `已就绪（未认出角色：不会放大，站到游戏里即可）` | GWorld 链还没解析出本地角色，稍等或进入游戏世界即可 |
 | `未找到游戏函数：Profile 缺少 nte.multi-hit.* 符号，或游戏已更新导致特征码失效` | 第 3 步没做，或游戏更新了 —— 插件保持惰性 |
 | `挂钩失败（burst=0x… gate=0x…）` | 地址找到了但装钩失败，通常是别的插件已占用同一地址 |
 
@@ -167,7 +191,7 @@
 
 ## 工作原理
 
-（给想读源码的人看的，全部逻辑都在 `plugin.cpp` 里，约 500 行）
+（给想读源码的人看的，全部逻辑都在 `plugin.cpp` 里，约 630 行）
 
 游戏里存在两个原生函数：
 
@@ -177,14 +201,39 @@
 
 插件做的事：
 
-1. 从 Profile 读出两条 `pattern`，经 `anomaly.interop.signature` 解析成实际地址；
+1. 从 Profile 读出三条 `pattern`（`burst` / `gate` / `ue5.GWorld`），经
+   `anomaly.interop.signature` 解析成实际地址；
 2. 用 `anomaly.interop.hook` 钩住 `burst`：在 detour 里**先原样调用一次**，再用**同一组参数**
-   重放 `N-1` 次；
-3. 同时钩住 `gate`：**只在放大期间**强制返回 1（放行），否则原样转发 —— 这就是「关闭开关等于
-   游戏原样」的实现方式；
+   重放 `N-1` 次 —— 但**只在这一击是自己打出去的时候**（见下）；
+3. 同时钩住 `gate`：**只在「我方那一击」且放大期间**强制返回 1（放行），否则原样转发 —— 这就是
+   「关闭开关等于游戏原样」的实现方式；
 4. 重放期间用**线程局部重入守卫**拦截自己触发的重放，避免指数级放大；
 5. 重放期间持有宿主的 **回调租约**（`begin_callback` / `end_callback`），这样热重载或卸载插件时
    宿主会等这次调用退出，不会把代码页从脚下拆掉。
+
+### 方向过滤（1.1.0）
+
+`burst` 对「谁打谁」本身不敏感，所以单纯重放会连敌人打你的伤害一起放大。判据来自反汇编：
+
+```asm
+; burst 开头
+mov  rbx, [rdx + 0xa8]     ; b = rdx；取 *(b+0xa8) = 施放者所属 Pawn
+cmp  byte ptr [rcx + 0xa8], 0
+mov  rbx, [rbx + 0x160]    ; 有条件再解一层
+...
+mov  rdx, rbx              ; rdx = 施放者 Pawn → 作为 gate 的第 2 个参数
+```
+
+所以：
+
+- `burst` 的第 2 个参数 `b` 是本次结算的**施放者对象**，`*(b+0xa8)` 是施放者 Pawn；
+- `gate` 的第 2 个参数就是同一个值，因此两个 detour 都能独立判定；
+- 只有 `*(b+0xa8) == 本地玩家 Pawn` 时才放大。本地 Pawn 由插件每帧沿
+  `GWorld(+0x230) → GameInstance(+0x38) → LocalPlayers[0](+0x30) → PlayerController(+0x308) → Pawn`
+  解析并缓存（纯只读，不调宿主服务）。
+
+**认不出本地 Pawn ⇒ 一律不放大**（fail-safe）。代价是切角色瞬间可能少放大一小部分，
+但绝不会把敌人伤害改强。
 
 设计上的取舍：**宁可惰性，绝不猜地址**。Profile 读不到、特征码不匹配、装钩失败 —— 任何一步失败都
 只是保持不工作并在面板写明原因。
@@ -195,9 +244,10 @@
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `plugin.dll` | 361984 | 插件本体（x64） |
-| `plugin.cpp` | 21901 | 完整源码，方便审阅 |
+| `plugin.dll` | 373760 | 插件本体（x64） |
+| `plugin.cpp` | 28865 | 完整源码，方便审阅 |
 | `manifest.json` | 807 | 插件清单：ID、版本号、面板提示词、依赖的服务 |
+| `CHANGELOG.md` | — | 版本变更说明 |
 | `README.md` | — | 本文件 |
 | `LICENSE` | 34523 | AGPL-3.0 全文 |
 | `package.sha256` | — | 上面除本清单外所有文件的 SHA-256 校验清单 |
@@ -205,25 +255,28 @@
 SHA-256：
 
 ```text
-1EBE8E9A331EFD11BCE906E1602962CE4FDFF309735EC1E977E4A36FED0267F8  plugin.dll
-E8212791F35C044F9F2C65919948B72F5B53C582792F0753D0AEE3B8E2622CFE  plugin.cpp
-0B70BB4F8905BF83D68BEF01B0652DD39EBADB16855D92861DCCDF6CCED5E014  manifest.json
+DE530AF63BF73874441E9C0FD432728DB404D46B254B21D1C29188E979A6BD10  plugin.dll
+ED8D1980923C9BA4102996B11D932AE11E3CBEBD6C925EE8F9D345296F4ED2AC  plugin.cpp
+B5822E581884C17F2FA963D008206E9C30CB424C0EB913C9BACF46CB4F3AE06E  manifest.json
+E3EE354E3DE130D32B884FE035B1D56C653F0DE6A8AF41CAA735674E508B12F6  CHANGELOG.md
 8486A10C4393CEE1C25392769DDD3B2D6C242D6EC7928E1414EFFF7DFB2F07EF  LICENSE
 ```
+
+> `package.sha256` 不覆盖它自己和 `README.md`（含自身哈希会造成自指循环）。
 
 用宿主自带工具校验整包（在本目录下执行）：
 
 ```powershell
 anomaly-plugin validate .
-# valid id=anomaly.builtin.multi-hit-mini version=1.0.0 entry=plugin.dll
+# valid id=anomaly.builtin.multi-hit-mini version=1.1.0 entry=plugin.dll
 ```
 
 > ⚠️ `package.sha256` 必须**恰好覆盖包内每个文件**。宿主在从插件源安装/更新时会逐条核对，
 > 报 `package.sha256 does not cover the exact package content` 就说明包里增删过文件而没重新打包。
-> 此时用 `anomaly-plugin pack .\MultiHit-1.0.0 --output <临时目录>` 重新生成一份即可。
+> 此时用 `anomaly-plugin pack .\MultiHit-1.1.0 --output <临时目录>` 重新生成一份即可。
 
 > 版本号与面板提示词**只在 `manifest.json` 里维护**：插件启动时读取自己包内的清单，把
-> `version` 拼到面板标题后面（显示为「多重打击 v1.0.0」），`description` 直接当作面板上的
+> `version` 拼到面板标题后面（显示为「多重打击 v1.1.0」），`description` 直接当作面板上的
 > 提示词。改这两项不需要重新编译。
 
 ---
