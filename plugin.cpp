@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,10 +33,18 @@ namespace {
 // ——— 界面文案：面板标题、开关、输入框 ———
 // 面板标题后缀的版本号与那句提示词都从 manifest.json 读（见 LoadManifestIdentity），
 // 所以改版本号或改提示词只需要动 manifest.json，不用重新编译。
+// 身份必须与 manifest.json 的 id 一字不差，否则宿主拒绝加载
+//   （`plugin identity mismatch: manifest=… descriptor=…` ⇒ state=faulted）。
+//   本仓库是**公开发布版**。1.2.0 起 id 由 `anomaly.builtin.multi-hit-mini` 改为
+//   `zhengfeng.multi-hit` —— 宿主 3.x 的清单 schema 要求 id **恰好两段**，
+//   原来的三段 id 在新宿主上直接 validate 失败（`does not match regex pattern`），
+//   不是可选项。代价：升级后要在插件列表里重新启用一次。
+//   同一份源码在本地还有一个测试版产物（换 id / 标题），只用于开发验证，不对外发布。
+constexpr char kPluginId[] = "zhengfeng.multi-hit";
 constexpr char kPanelTitle[] = "多重打击";
 constexpr char kEnableLabel[] = "启用多重打击";
 constexpr char kMultiplierLabel[] = "每次结算几次（2-100）";
-constexpr char kFallbackVersion[] = "1.1.0";
+constexpr char kFallbackVersion[] = "1.2.0";
 constexpr char kFallbackHint[] = "建议倍率控制在50以下，超过可能造成卡顿、被服务器踢等异象";
 
 // 倍率上限 100：实测 50 安全、200 会被服务端踢下线（AI接手文件 §9.29）。
@@ -48,6 +57,28 @@ constexpr char kSymbolGate[] = "nte.multi-hit.gate";
 constexpr char kSymbolGWorld[] = "ue5.GWorld";
 constexpr char kModuleName[] = "HTGame.exe";
 constexpr char kSectionName[] = ".text";
+
+// ——— 内置特征码（2026-11-29 归一：回到 11-07 验证过能用的「真身」）———
+//   ⛔ 今天走过的弯路（务必别再犯）：
+//     ① 先按 3.1.2 profile 的 nte.HTAbilityCharacter.BroadcastCharacterOnDamaged 去 hook，
+//        那是 UFunction 的 native **thunk**（签名 (object, FFrame&, result)，只负责参数打包+转发）。
+//        重放它只会让伤害数字多弹，血量不变；方向判据 `*(b+0xa8)` 也必然失效（rdx 是 FFrame*）。
+//     ② 后来用「带具体 jz 偏移」的完整 pattern 去扫真身，0 命中 ⇒ 误判成「函数被游戏改掉了」。
+//        实际是偏移会随重编译变化，**必须用通配**。
+//     ③ 记忆里 10-07 早就记过这一条：「MultiHit = 钩错层（钩反射包装器 UFunction::Func 而
+//        游戏 C++ 直调真身），改钩真身后成功」。今天原样重演了一次。
+//   现在两条都在原地、且都**没被宿主 hook**（原始字节）：
+//     burst 0x1477B45E0：test rdx,rdx / jz / push rdi / sub rsp,60h / mov rdi,rcx / test r8,r8 / jz
+//     gate  0x1477B0580：mov rax,rsp / 存 rbx,rsi,rdi / push rbp,r12-r15 / lea rbp,[rax-57h] / sub rsp,0D0h
+constexpr char kBuiltinBurst[] =
+    "48 85 D2 0F 84 ?? ?? 00 00 57 48 83 EC 60 48 8B F9 4D 85 C0 0F 84 ?? ?? 00 00 "
+    "48 89 5C 24 70 48";
+constexpr char kBuiltinGate[] =
+    "48 8B C4 48 89 58 08 48 89 70 18 48 89 78 20 55 41 54 41 55 41 56 41 57 48 8D "
+    "68 A9 48 81 EC D0";
+
+// 特征码来源：L=profiles-local，P=官方 profile，B=内置兜底
+enum class PatternSource : std::uint8_t { None = 0, Local, Bundled, Builtin };
 
 // ——— 方向过滤（2026-10-20 移植自工具箱 0.11.0）———
 // 症状（用户报的 bug）：burst 对「谁打谁」不敏感 ⇒ 敌人打我的伤害也被放大。
@@ -74,6 +105,8 @@ constexpr std::size_t kGWorldInstrSize = 7;
 
 // burst 与 gate 都是 5 参数原生函数：x64 下前 4 个走 rcx/rdx/r8/r9，第 5 个在 [rsp+0x28]
 // （反汇编逐条核对过：burst 读 [rsp+0x90]、gate 读 [rbp+0x7f]，换算后都是入口 +0x28）。
+// 真身签名（11-07 实证）：burst(a=rcx, b=rdx, c=r8, d=r9, e=[rsp+0x28])，5 个指针。
+// ⛔ 不要照 UFunction thunk 的 3 参数写 —— 那是包装器，见 kBuiltinBurst 上方注释。
 using NativeFn = void*(__fastcall*)(void*, void*, void*, void*, void*);
 
 struct Context final {
@@ -86,6 +119,9 @@ struct Context final {
     NativeFn gate_original{};
     AnomalyGenerationHandleV1 burst_hook{};
     AnomalyGenerationHandleV1 gate_hook{};
+    // 两条特征码各自实际来自哪里（profiles-local / 官方 profile / 内置兜底），用于面板诊断
+    PatternSource burst_src{PatternSource::None};
+    PatternSource gate_src{PatternSource::None};
     std::atomic<std::uint64_t> bursts{};
     std::atomic<std::uint64_t> replays{};
 
@@ -101,6 +137,9 @@ struct Context final {
     int window_open{1};
     char status[192]{"正在等待游戏模块…"};
     std::uint64_t next_try_ms{};
+    // 2026-11-29：失败重试必须退避。Arm 里要读 512KB profile + 全 `.text` 扫描，
+    // 固定每 2 秒重试一次会把 p99 直接顶到百毫秒级（实测 177ms）。
+    std::uint32_t retry_backoff_ms{5000U};
 };
 
 Context* g_context{};             // detour 没有 user 参数，只能从这里取状态
@@ -181,6 +220,34 @@ std::uintptr_t ResolveLocalPawn(const std::uintptr_t gworld_slot) noexcept {
     return ReadPtr(controller, kControllerToPawn);
 }
 
+// ——— 一次性诊断（2026-11-29）———
+// 背景：hook 两头都装上了（入口变 E9），但功能无效。指针链已验证可通（Pawn 拿得到），
+// 所以要把 burst 的真实参数抓出来看：b 到底是什么、*(b+0xa8) 等不等于本地 Pawn。
+// ⚠ 只在前 20 次调用时写，且仅在开关打开时；测完可整段删除。
+std::atomic<std::uint32_t> g_diag_count{0};
+
+void DiagBurst(const void* b, const std::uintptr_t causer, const std::uintptr_t pawn,
+               const std::uint32_t multiplier) noexcept {
+    const std::uint32_t n = g_diag_count.fetch_add(1U, std::memory_order_relaxed);
+    if (n >= 20U) return;
+    wchar_t* local = nullptr;
+    std::size_t size = 0;
+    if (_wdupenv_s(&local, &size, L"LOCALAPPDATA") != 0 || local == nullptr) return;
+    wchar_t path[MAX_PATH]{};
+    const bool ok =
+        _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\Anomaly\\MultiHitMini-diag.log", local) >= 0;
+    std::free(local);
+    if (!ok) return;
+    FILE* file = nullptr;
+    // ⚠ 一律追加：用 "w" 会把 DiagLine 写的 arm/hook 行覆盖掉（11-29 踩过）
+    if (_wfopen_s(&file, path, L"a") != 0 || file == nullptr) return;
+    std::fprintf(file,
+                 "[%u] b=%p  *(b+0xa8)=0x%llX  local_pawn=0x%llX  mult=%u  match=%d\n", n, b,
+                 static_cast<unsigned long long>(causer), static_cast<unsigned long long>(pawn),
+                 multiplier, causer == pawn ? 1 : 0);
+    std::fclose(file);
+}
+
 // ——— detour ———
 
 void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
@@ -190,8 +257,13 @@ void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
     void* const result = context->burst_original(a, b, c, d, e);  // 先按游戏原本的语义走一次
 
     // ★ 方向过滤：只重放「我自己打出去的」结算。
-    //   敌人打我时 b 是敌方对象、*(b+0xa8) 是敌人 Pawn ⇒ own=false ⇒ 原样返回，伤害不放大。
+    //   11-07 实证：burst 里 `mov rbx,[rdx+0xa8]` ⇒ b 是本次结算的施放者对象，*(b+0xa8) 是 Pawn；
+    //   敌人打我时 b 是敌方对象 ⇒ own=false ⇒ 原样返回，伤害不放大。
     const bool own = IsOwnHit(b);
+    if (context->enabled.load(std::memory_order_relaxed) != 0) {
+        DiagBurst(b, CauserPawn(b), LocalPawnNow(),
+                  context->multiplier.load(std::memory_order_relaxed));
+    }
     if (!(Amplifying() && own)) {
         if (!own && context->enabled.load(std::memory_order_relaxed) != 0) {
             context->skipped_foreign.fetch_add(1U, std::memory_order_relaxed);
@@ -224,11 +296,13 @@ void* ANOMALY_CALL BurstDetour(void* a, void* b, void* c, void* d, void* e) {
     return result;
 }
 
-// gate 是 burst 的节流判定：返回 0 会让 burst 开头的 `je` 直接退出。
-// 参数顺序是 gate(a, X, b, c, e)，其中 X = *(b+0xa8) —— 就是 burst 传进来的「施放者 Pawn」
-// （0x768300F `mov rbx,[rdx+0xa8]` → 0x768304D `mov rdx,rbx` 实证）。
+// gate 是 burst 的结算许可判定：返回 0 会让 burst 开头的 `test al,al; jz` 直接退出。
+// ⚠ 2026-11-29（游戏 11-27 更新后）：**签名变了** —— 新版 gate 只有 1 个参数，pawn 在 rcx。
+//   实证（新 burst 0x1477B9EE0 内部）：
+//     `mov rsi,[rdx+0A8h]`（施放者 Pawn）→ `mov rcx,rsi` → `call gate` → `test al,al` → `jz`
+//   旧版是 gate(a, pawn, b, c, e) 5 参数、pawn 在第 2 个；现在第 1 个就是 pawn。
 // ★ 只有「这一击是我打出去的」（或我们自己的重放）才恒返回 1；
-//   敌人打我的那一击原样转发给游戏自己的门控 —— 否则会绕过敌人的节流判定，反而把敌人伤害改强。
+//   敌人打我的那一击原样转发给游戏自己的判定 —— 否则会绕过敌人侧的限制，反而把敌人伤害改强。
 void* ANOMALY_CALL GateDetour(void* a, void* causer_pawn, void* b, void* c, void* e) {
     Context* const context = g_context;
     const std::uintptr_t pawn = LocalPawnNow();
@@ -315,10 +389,22 @@ void LoadManifestIdentity() noexcept {
                 g_identity.version);
 }
 
-// ——— 从 Profile 取 pattern，再解析地址 ———
+// ——— 取 pattern，再解析地址 ———
 
-// 读 <游戏目录>\Anomaly\profiles\nte\nte-current.json 里某个符号的 pattern 文本。
-// 任何一步失败都返回 false —— 降级优于猜测。
+// 在单个 profile 文件里找某个符号的 pattern 文本。任何一步失败都返回 false（降级优于猜测）。
+bool PatternInFile(const wchar_t* raw_path, const char* symbol, char* out,
+                   const std::size_t cap) noexcept {
+    std::string json;
+    if (!ReadFileText(raw_path, json)) return false;
+
+    const std::size_t symbol_at = json.find(std::string("\"") + symbol + "\"");
+    if (symbol_at == std::string::npos) return false;
+    const std::size_t pattern_at = json.find("\"pattern\"", symbol_at);
+    if (pattern_at == std::string::npos) return false;
+    return JsonStringValue(json.substr(pattern_at), "pattern", out, cap);
+}
+
+// 读官方 profile（bundled）里的符号。宿主自己的符号（如 ue5.GWorld）继续走这条。
 bool ProfilePattern(const char* symbol, char* out, const std::size_t cap) noexcept {
     wchar_t exe[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return false;
@@ -331,15 +417,39 @@ bool ProfilePattern(const char* symbol, char* out, const std::size_t cap) noexce
                      exe) < 0) {
         return false;
     }
+    return PatternInFile(path, symbol, out, cap);
+}
 
-    std::string json;
-    if (!ReadFileText(path, json)) return false;
-
-    const std::size_t symbol_at = json.find(std::string("\"") + symbol + "\"");
-    if (symbol_at == std::string::npos) return false;
-    const std::size_t pattern_at = json.find("\"pattern\"", symbol_at);
-    if (pattern_at == std::string::npos) return false;
-    return JsonStringValue(json.substr(pattern_at), "pattern", out, cap);
+// 2026-11-29：multi-hit 的两条 pattern 按宿主自己的层次顺序查找
+//   local-override(300) → bundled(100) → **内置兜底**。
+//   ⛔ 不许再只认 bundled —— 那正是「写了 profiles-local 也不生效」的根因。
+PatternSource FindPattern(const char* symbol, const char* builtin, char* out,
+                          const std::size_t cap) noexcept {
+    wchar_t exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) != 0) {
+        wchar_t* const slash = std::wcsrchr(exe, L'\\');
+        if (slash != nullptr) {
+            *slash = L'\0';
+            struct Candidate final {
+                const wchar_t* format;
+                PatternSource source;
+            };
+            const Candidate candidates[] = {
+                {L"%ls\\Anomaly\\profiles-local\\nte\\nte-current.json", PatternSource::Local},
+                {L"%ls\\Anomaly\\profiles\\nte\\nte-current.json", PatternSource::Bundled},
+            };
+            for (const Candidate& candidate : candidates) {
+                wchar_t path[MAX_PATH]{};
+                if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, candidate.format, exe) < 0) continue;
+                if (PatternInFile(path, symbol, out, cap)) return candidate.source;
+            }
+        }
+    }
+    if (builtin != nullptr && builtin[0] != '\0') {
+        std::snprintf(out, cap, "%s", builtin);
+        return PatternSource::Builtin;
+    }
+    return PatternSource::None;
 }
 
 std::uintptr_t ResolveSymbol(const Context& context, const char* symbol) noexcept {
@@ -358,6 +468,55 @@ std::uintptr_t ResolveSymbol(const Context& context, const char* symbol) noexcep
     return address;
 }
 
+// multi-hit 专用：profile 里没有该符号就用内置兜底；两条都走同一套解析。
+std::uintptr_t ResolveSymbolBuiltin(const Context& context, const char* symbol,
+                                    const char* builtin, PatternSource* out_source) noexcept {
+    if (out_source != nullptr) *out_source = PatternSource::None;
+    if (context.signature == nullptr || context.signature->resolve == nullptr) return 0;
+
+    char pattern[512]{};
+    const PatternSource source = FindPattern(symbol, builtin, pattern, sizeof(pattern));
+    if (out_source != nullptr) *out_source = source;
+    if (source == PatternSource::None) return 0;
+
+    std::uintptr_t address = 0;
+    if (context.signature
+            ->resolve(context.signature->user, anomaly::sdk::StringView(kModuleName),
+                      anomaly::sdk::StringView(kSectionName), anomaly::sdk::StringView(pattern),
+                      &address)
+            .code != ANOMALY_STATUS_V1_OK ||
+        address == 0) {
+        // 注意：source 保留原值 —— 有 pattern 却扫不到 = 特征码失效（与「找不到 pattern」不同）
+        return 0;
+    }
+    return address;
+}
+
+// ——— 过程日志（诊断用，测完可删）———
+// 目的：确认 hook->create 到底返回什么，以及解析到了哪个地址。
+// 每次插件重载后第一次写会清空文件（g_diag_fresh=false）。
+bool g_diag_fresh = false;
+
+void DiagLine(const char* fmt, ...) noexcept {
+    wchar_t* local = nullptr;
+    std::size_t size = 0;
+    if (_wdupenv_s(&local, &size, L"LOCALAPPDATA") != 0 || local == nullptr) return;
+    wchar_t path[MAX_PATH]{};
+    const bool ok =
+        _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\Anomaly\\MultiHitMini-diag.log", local) >= 0;
+    std::free(local);
+    if (!ok) return;
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path, g_diag_fresh ? L"a" : L"w") != 0 || file == nullptr) return;
+    g_diag_fresh = true;
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(file, fmt, args);
+    va_end(args);
+    std::fputc('\n', file);
+    std::fclose(file);
+}
+
 bool ArmOne(Context& context, const std::uintptr_t target, void* detour, const char* label,
             NativeFn* out_original, AnomalyGenerationHandleV1* out_handle) noexcept {
     AnomalyHookRequestV1 request{sizeof(request)};
@@ -366,9 +525,13 @@ bool ArmOne(Context& context, const std::uintptr_t target, void* detour, const c
     request.detour = detour;
     request.label = anomaly::sdk::StringView(label);
     std::uintptr_t original = 0;
-    if (context.hook->create(context.hook->user, &request, &original, out_handle).code !=
-            ANOMALY_STATUS_V1_OK ||
-        original == 0 || out_handle->id == 0) {
+    const AnomalyStatusV1 status =
+        context.hook->create(context.hook->user, &request, &original, out_handle);
+    DiagLine("hook create %-18s target=0x%llX code=%u original=0x%llX handle=%llu", label,
+             static_cast<unsigned long long>(target), status.code,
+             static_cast<unsigned long long>(original),
+             static_cast<unsigned long long>(out_handle->id));
+    if (status.code != ANOMALY_STATUS_V1_OK || original == 0 || out_handle->id == 0) {
         return false;
     }
     *out_original = reinterpret_cast<NativeFn>(original);
@@ -405,17 +568,41 @@ std::uintptr_t GWorldSlotFrom(const std::uintptr_t instruction) noexcept {
 
 // 解析 + 挂钩。失败时保持惰性，把原因留在面板上。
 void Arm(Context& context) noexcept {
+    // 失败就退避（5s→10s→20s→40s→60s 封顶），成功则不再重试。
+    const auto retry_later = [&context]() noexcept {
+        context.next_try_ms = GetTickCount64() + context.retry_backoff_ms;
+        const std::uint32_t doubled = context.retry_backoff_ms * 2U;
+        context.retry_backoff_ms = doubled > 60000U ? 60000U : doubled;
+    };
     if (context.hook == nullptr || context.hook->create == nullptr || context.signature == nullptr) {
         SetStatus(context, "等待宿主服务就绪…");
+        retry_later();
         return;
     }
 
-    const std::uintptr_t burst = ResolveSymbol(context, kSymbolBurst);
-    const std::uintptr_t gate = ResolveSymbol(context, kSymbolGate);
-    if (burst == 0 || gate == 0) {
-        SetStatus(context, "未找到游戏函数：Profile 缺少 nte.multi-hit.* 符号，或游戏已更新导致特征码失效");
+    const std::uintptr_t burst =
+        ResolveSymbolBuiltin(context, kSymbolBurst, kBuiltinBurst, &context.burst_src);
+    if (burst == 0) {
+        // 三分类（铁律 108：诊断要能区分不同故障，不许一句话混到底）
+        if (context.burst_src == PatternSource::None) {
+            SetStatus(context, "未找到特征码：burst 的 profile 与内置 pattern 都不可用");
+        } else {
+            SetStatus(context, "特征码失效：burst pattern 存在但游戏里扫不中（游戏可能又更新了）");
+        }
+        retry_later();
         return;
     }
+    // gate 可选：新版二进制里旧版的 5 参数节流 gate 已不成立（burst 内既没有 [rbx+0xa8]，
+    // 也没有「call → test al,al → jz」的形态）⇒ 找不到就只 hook burst，不猜地址。
+    const std::uintptr_t gate =
+        ResolveSymbolBuiltin(context, kSymbolGate, kBuiltinGate, &context.gate_src);
+    if (gate == 0) {
+        context.gate_src = PatternSource::None;
+    }
+    DiagLine("arm: burst=0x%llX src=%d | gate=0x%llX src=%d | local_pawn=0x%llX",
+             static_cast<unsigned long long>(burst), static_cast<int>(context.burst_src),
+             static_cast<unsigned long long>(gate), static_cast<int>(context.gate_src),
+             static_cast<unsigned long long>(LocalPawnNow()));
 
     // GWorld 只影响「能不能认出本地 Pawn」＝方向过滤能否生效。
     // 解析失败不阻止挂钩：此时 IsOwnHit 恒 false ⇒ 不放大（fail-safe，绝不放大敌人）。
@@ -428,8 +615,11 @@ void Arm(Context& context) noexcept {
     const bool burst_ok =
         ArmOne(context, burst, reinterpret_cast<void*>(&BurstDetour), "multi-hit-burst",
                &burst_original, &burst_hook);
-    const bool gate_ok = ArmOne(context, gate, reinterpret_cast<void*>(&GateDetour),
-                                "multi-hit-gate", &gate_original, &gate_hook);
+    // gate 缺失（新版结构不成立）视为跳过，不算失败
+    const bool gate_ok =
+        (gate == 0) ? true
+                    : ArmOne(context, gate, reinterpret_cast<void*>(&GateDetour), "multi-hit-gate",
+                             &gate_original, &gate_hook);
     if (!burst_ok || !gate_ok) {
         if (burst_ok && context.hook->release != nullptr) {
             context.hook->release(context.hook->user, burst_hook);
@@ -438,9 +628,10 @@ void Arm(Context& context) noexcept {
             context.hook->release(context.hook->user, gate_hook);
         }
         std::snprintf(context.status, sizeof(context.status),
-                      "挂钩失败（burst=0x%llX gate=0x%llX）；游戏更新后本插件需新的特征码",
+                      "挂钩失败（burst=0x%llX gate=0x%llX）：函数已定位但 hook 没装上",
                       static_cast<unsigned long long>(burst),
                       static_cast<unsigned long long>(gate));
+        retry_later();
         return;
     }
 
@@ -448,9 +639,32 @@ void Arm(Context& context) noexcept {
     context.gate_original = gate_original;
     context.burst_hook = burst_hook;
     context.gate_hook = gate_hook;
-    std::snprintf(context.status, sizeof(context.status), "已就绪（burst=0x%llX gate=0x%llX）",
-                  static_cast<unsigned long long>(burst),
-                  static_cast<unsigned long long>(gate));
+    context.next_try_ms = ~0ULL;   // 成功：不再重试
+    context.retry_backoff_ms = 5000U;
+    // 状态里带上特征码来源：B/P/L 分别表示内置兜底 / 官方 profile / 本地覆盖
+    const auto tag = [](const PatternSource s) -> char {
+        switch (s) {
+            case PatternSource::Local:
+                return 'L';
+            case PatternSource::Bundled:
+                return 'P';
+            case PatternSource::Builtin:
+                return 'B';
+            default:
+                return '-';
+        }
+    };
+    if (gate == 0) {
+        std::snprintf(context.status, sizeof(context.status),
+                      "已就绪（burst=0x%llX 未 hook gate ｜ 特征码=%c）",
+                      static_cast<unsigned long long>(burst), tag(context.burst_src));
+    } else {
+        std::snprintf(context.status, sizeof(context.status),
+                      "已就绪（burst=0x%llX gate=0x%llX ｜ 特征码=%c/%c）",
+                      static_cast<unsigned long long>(burst),
+                      static_cast<unsigned long long>(gate), tag(context.burst_src),
+                      tag(context.gate_src));
+    }
 }
 
 // ——— 配置持久化：只有两个键 ———
@@ -504,6 +718,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
     }
     Context* const context = new (std::nothrow) Context();
     if (context == nullptr) return {ANOMALY_STATUS_V1_FAILED, 0, {nullptr, 0}};
+
+    g_diag_fresh = false;   // 每次重载后第一行日志会清空诊断文件
 
     context->host = host;
     const anomaly::sdk::Host service_host(host);
@@ -572,8 +788,7 @@ void ANOMALY_CALL Update(void* plugin_context, double /*delta_seconds*/) {
     }
     const std::uint64_t now = GetTickCount64();
     if (now < context->next_try_ms) return;
-    context->next_try_ms = now + 2000U;  // 游戏模块/Profile 可能还没就位，2 秒后重试
-    Arm(*context);
+    Arm(*context);   // Arm 自己设置下次重试时间：成功则不再重试，失败按退避翻倍
 }
 
 void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
@@ -614,9 +829,9 @@ AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* descriptor) {
     LoadManifestIdentity();  // 版本号与提示词的唯一来源；读不到则退回编译期默认值
     descriptor->api_major = ANOMALY_PLUGIN_API_V1_MAJOR;
     descriptor->api_minor = ANOMALY_PLUGIN_API_V1_MINOR;
-    descriptor->id = anomaly::sdk::StringView("anomaly.builtin.multi-hit-mini");
+    descriptor->id = anomaly::sdk::StringView(kPluginId);
     descriptor->name = anomaly::sdk::StringView(kPanelTitle);
-    descriptor->author = anomaly::sdk::StringView("Anomaly");
+    descriptor->author = anomaly::sdk::StringView("ZhengFeng");
     descriptor->version = anomaly::sdk::StringView(g_identity.version);
     descriptor->on_load = &Load;
     descriptor->on_start = &Start;

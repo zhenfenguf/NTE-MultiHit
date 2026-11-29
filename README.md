@@ -4,30 +4,44 @@
 
 **Anomaly 插件 · 为《异环》(Neverness To Everness) 提供「倍攻」效果**
 
-版本 `1.1.0`　·　插件 ID `anomaly.builtin.multi-hit-mini`　·　许可 [AGPL-3.0-only](https://www.gnu.org/licenses/agpl-3.0.html)
+版本 `1.2.0`　·　插件 ID `zhengfeng.multi-hit`　·　许可 [AGPL-3.0-only](https://www.gnu.org/licenses/agpl-3.0.html)
+
+需要 [**Anomaly 宿主**](https://github.com/AnomalyNTE/Anomaly) —— 本插件不能单独运行。
 
 </div>
 
 ---
 
-## 1.1.0 更新
+## 1.2.0 更新
 
-**修复：敌人打你的伤害不再被放大。**
+**游戏更新后失效的问题，修好了 —— 而且不再需要你手动改 Profile。**
 
-此前「谁打谁」是不区分的 —— 敌人对你的伤害同样被放大。现在只放大**你自己打出去**的结算。
-判据来自实测：命中结算函数 `burst` 的第 2 个参数是本次结算的「施放者对象」，其 `+0xa8`
-字段是施放者所属的角色 Pawn；只有它等于本地玩家 Pawn 时才放大。门控 `gate` 同步收窄
-（此前无条件放行会**绕过敌人的节流判定**，反而可能把敌人伤害改强）。
+1. **重新定位两个真身函数**，并把特征码里写死的跳转位移全部改成通配。
+   之前用「带具体位移量」的完整特征码去扫，扫不到就误判成「游戏把函数删了」；
+   其实只是重编译后位移变了。
+2. **新增内置兜底特征码**。以前只从宿主 profile 读 `nte.multi-hit.*` 两个符号，
+   而新版宿主的 profile 把它们删掉了 ⇒ 插件直接失效。现在按宿主自己的顺序查找：
+   `profiles-local` → 官方 `profiles` → **内置**。所以
+   **§3「在 Profile 里登记符号」已从「必做」变成「可选」**。
+3. **挂钩失败重试改成指数退避**（5s → 10s → 20s → 40s → 60s）。
+   以前固定 2 秒重试一次，每次都要读 512KB profile + 全 `.text` 段扫描，
+   实测把插件自己的 p99 拉到 **177ms**。
+4. **面板把失败原因分成三类**，不再一句话混到底：
+   `未找到特征码` / `特征码失效（pattern 存在但扫不中）` / `挂钩失败（已定位但钩子没装上）`；
+   成功时还会显示特征码来源（官方 / 内置），一眼看出用的是哪一份。
 
-认不出本地角色时**不放大**（fail-safe）—— 宁可少放大，绝不放大敌人。
+> 1.1.0 的「方向过滤」（只放大你打出去的结算）保持不变。
 
-状态行新增计数，便于确认过滤在工作：
+### ⚠️ 升级须知：插件 ID 变了
 
-```text
-已就绪   放大 N 次 / 追加结算 N 次 / 跳过敌方 N 次
-```
+1.2.0 把插件 ID 从 `anomaly.builtin.multi-hit-mini` 改成 **`zhengfeng.multi-hit`**。
 
-「跳过敌方」就是你挨打时被正确放过的次数。详见 [`CHANGELOG.md`](CHANGELOG.md)。
+原因是硬性的：宿主 3.x 的清单 schema 要求 ID **恰好两段**，原来那三段 ID 在新宿主上
+连 `validate` 都过不了（`does not match regex pattern`）。旧版之所以能用，是因为当时的宿主
+还允许三段。
+
+**代价只有一个：升级后要在插件列表里重新启用一次。**（启用状态按 ID 记录，换了 ID 就是新插件。）
+装好新版后建议把旧的 `MultiHit-1.1.0` 目录删掉，避免两个版本同时出现。
 
 ---
 
@@ -61,11 +75,11 @@
 ### 2. 放入插件目录
 
 宿主默认从 **`<游戏目录>\HT\Binaries\Win64\Anomaly\plugins\`** 加载插件 —— 也就是
-`HTGame.exe` 同级目录下的 `Anomaly\plugins`。把整个 `MultiHit-1.1.0` 文件夹放进去即可：
+`HTGame.exe` 同级目录下的 `Anomaly\plugins`。把整个 `MultiHit-1.2.0` 文件夹放进去即可：
 
 ```text
 <游戏目录>\HT\Binaries\Win64\Anomaly\plugins\
-  MultiHit-1.1.0\
+  MultiHit-1.2.0\
     manifest.json
     plugin.dll
     （其余文件可选，宿主只按 manifest 里声明的 entry 找 dll）
@@ -82,23 +96,27 @@
 > 把插件目录放到用户可写的位置，就不必每次写游戏安装目录都提管理员权限。
 > ⚠️ 但**同时只会加载这一个目录** —— 改掉之后，原先放在 `Anomaly\plugins` 里的插件就不再生效了。
 
-### 3. ⚠️ 在 Profile 里登记两个符号（**必做，否则插件不会工作**）
+### 3. 在 Profile 里登记两个符号（**1.2.0 起可选**）
 
-本插件**不在代码里硬编码任何游戏地址**，而是从宿主加载的构建配置
-`<游戏目录>\Anomaly\profiles\nte\nte-current.json` 里读取两条特征码，再交给宿主的签名服务解析。
+**1.2.0 起这一步可以跳过**：插件内置了这两条特征码，读不到 profile 也能工作。
 
-如果那份文件里没有下面两个符号，插件会保持惰性（面板会写明原因），不会崩也不会乱猜地址。
+插件**不在代码里硬编码任何游戏地址**，运行时按宿主自己的优先级链找特征码：
 
-把这两项加进 `nte-current.json` 的 `symbols` 对象：
+1. `<游戏目录>\Anomaly\profiles-local\nte\` 下的本地覆盖（你在那里改过就以你为准）；
+2. `<游戏目录>\Anomaly\profiles\nte\nte-current.json`（官方那份，新版宿主已删掉这两个符号）；
+3. **内置兜底**（编译进 dll，就是你正在用的这份）。
+
+所以「作者更新 profile 把符号删了」不会再让插件失效。想自己覆盖时，把下面两项加进
+`nte-current.json` 的 `symbols` 对象即可（特征码已通配，不随重编译失效）：
 
 ```json
 "nte.multi-hit.burst": {
   "module": "HTGame.exe",
   "section": ".text",
-  "pattern": "48 85 D2 0F 84 41 01 00 00 57 48 83 EC 60 48 8B F9 4D 85 C0 0F 84 2B 01 00 00 48 89 5C 24 70 48",
+  "pattern": "48 85 D2 0F 84 ?? ?? 00 00 57 48 83 EC 60 48 8B F9 4D 85 C0 0F 84 ?? ?? 00 00 48 89 5C 24 70 48",
   "resolve": {"kind": "direct"},
   "validators": ["address-in-module", "executable"],
-  "requiredBy": ["anomaly.builtin.multi-hit"]
+  "requiredBy": ["zhengfeng.multi-hit"]
 },
 "nte.multi-hit.gate": {
   "module": "HTGame.exe",
@@ -106,7 +124,7 @@
   "pattern": "48 8B C4 48 89 58 08 48 89 70 18 48 89 78 20 55 41 54 41 55 41 56 41 57 48 8D 68 A9 48 81 EC D0",
   "resolve": {"kind": "direct"},
   "validators": ["address-in-module", "executable"],
-  "requiredBy": ["anomaly.builtin.multi-hit"]
+  "requiredBy": ["zhengfeng.multi-hit"]
 }
 ```
 
@@ -129,7 +147,7 @@
 进游戏 → 按 `Insert` 呼出 Anomaly 界面 → **Plugins** → 找到「多重打击」→ 启用。
 
 > 启用状态记在 `<游戏目录>\Anomaly\config\plugin-enablement.json` 里，按插件 ID
-> （`anomaly.builtin.multi-hit-mini`）记录，所以给插件文件夹改个名字不会丢启用状态。
+> （`zhengfeng.multi-hit`）记录，所以给插件文件夹改个名字不会丢启用状态。
 
 ---
 
@@ -174,9 +192,10 @@
 - 官方建议 **≤ 50**。
 - 被踢属于账号层面的后果，**风险由使用者自负**。
 
-**2. 只支持当前游戏版本。** 两条特征码是针对特定版本的 `HTGame.exe` 定位出来的。游戏大版本更新后
-大概率失效 —— 失效时插件**不会崩溃**，只会保持惰性并在面板写明「未找到游戏函数…」，重新定位
-特征码即可（可用 Anomaly 仓库的 `tools/rescan_profile_signatures.ps1`）。
+**2. 特征码与游戏版本绑定。** 两条特征码是针对当前 `HTGame.exe` 定位的；游戏大版本更新后
+可能失效。失效时插件**不会崩溃**，只会保持惰性，并在面板写明是哪一类问题
+（`特征码失效` / `未找到特征码` / `挂钩失败`）。把新版的 `plugin.dll` 换上去即可 ——
+**不需要改 Profile**（内置兜底，见 §3）。
 
 **3. 不要与其它会钩同一批地址的插件同时启用。** 同一地址只能有一个钩子，先装的占位，另一个会
 `挂钩失败`。
@@ -191,7 +210,7 @@
 
 ## 工作原理
 
-（给想读源码的人看的，全部逻辑都在 `plugin.cpp` 里，约 630 行）
+（给想读源码的人看的，全部逻辑都在 `plugin.cpp` 里，约 843 行）
 
 游戏里存在两个原生函数：
 
@@ -201,8 +220,9 @@
 
 插件做的事：
 
-1. 从 Profile 读出三条 `pattern`（`burst` / `gate` / `ue5.GWorld`），经
-   `anomaly.interop.signature` 解析成实际地址；
+1. 取 `burst` / `gate` 两条 `pattern`：先查 `profiles-local`，再查官方 profile，
+   **都没有就用内置兜底**；再交给 `anomaly.interop.signature` 解析成实际地址
+   （`ue5.GWorld` 仍从 profile 读）；
 2. 用 `anomaly.interop.hook` 钩住 `burst`：在 detour 里**先原样调用一次**，再用**同一组参数**
    重放 `N-1` 次 —— 但**只在这一击是自己打出去的时候**（见下）；
 3. 同时钩住 `gate`：**只在「我方那一击」且放大期间**强制返回 1（放行），否则原样转发 —— 这就是
@@ -244,9 +264,9 @@ mov  rdx, rbx              ; rdx = 施放者 Pawn → 作为 gate 的第 2 个�
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `plugin.dll` | 373760 | 插件本体（x64） |
-| `plugin.cpp` | 28865 | 完整源码，方便审阅 |
-| `manifest.json` | 807 | 插件清单：ID、版本号、面板提示词、依赖的服务 |
+| `plugin.dll` | 368640 | 插件本体（x64） |
+| `plugin.cpp` | 40541 | 完整源码，方便审阅 |
+| `manifest.json` | 841 | 插件清单：ID、版本号、面板提示词、依赖的服务 |
 | `CHANGELOG.md` | — | 版本变更说明 |
 | `README.md` | — | 本文件 |
 | `LICENSE` | 34523 | AGPL-3.0 全文 |
@@ -255,11 +275,11 @@ mov  rdx, rbx              ; rdx = 施放者 Pawn → 作为 gate 的第 2 个�
 SHA-256：
 
 ```text
-DE530AF63BF73874441E9C0FD432728DB404D46B254B21D1C29188E979A6BD10  plugin.dll
-ED8D1980923C9BA4102996B11D932AE11E3CBEBD6C925EE8F9D345296F4ED2AC  plugin.cpp
-B5822E581884C17F2FA963D008206E9C30CB424C0EB913C9BACF46CB4F3AE06E  manifest.json
-E3EE354E3DE130D32B884FE035B1D56C653F0DE6A8AF41CAA735674E508B12F6  CHANGELOG.md
-8486A10C4393CEE1C25392769DDD3B2D6C242D6EC7928E1414EFFF7DFB2F07EF  LICENSE
+E310F29E5F5F817DC0C2BA5A4B1C0246E95819AEA5D1E50F3F6D811EEC5EA914  plugin.dll
+71B49F1114230CD2B804E1E47EB42C0502F628C58EDBB2312A61A7705D57D684  plugin.cpp
+D1D90C775B0C4D1F76A2E89118527D05FAC93C6E345759CBEC8161250FE7DE22  manifest.json
+C509ED661DCF765658E62FCB7F32DF2634F738E66FC8ABBE719E0F0D87B11FE3  CHANGELOG.md
+6F1E622C82A380075843BB084A7EC3B1F1D12A4A02526D75E78B0924A860AA75  LICENSE
 ```
 
 > `package.sha256` 不覆盖它自己和 `README.md`（含自身哈希会造成自指循环）。
@@ -268,35 +288,54 @@ E3EE354E3DE130D32B884FE035B1D56C653F0DE6A8AF41CAA735674E508B12F6  CHANGELOG.md
 
 ```powershell
 anomaly-plugin validate .
-# valid id=anomaly.builtin.multi-hit-mini version=1.1.0 entry=plugin.dll
+# valid id=zhengfeng.multi-hit version=1.2.0 entry=plugin.dll
 ```
 
 > ⚠️ `package.sha256` 必须**恰好覆盖包内每个文件**。宿主在从插件源安装/更新时会逐条核对，
 > 报 `package.sha256 does not cover the exact package content` 就说明包里增删过文件而没重新打包。
-> 此时用 `anomaly-plugin pack .\MultiHit-1.1.0 --output <临时目录>` 重新生成一份即可。
+> 此时用 `anomaly-plugin pack .\MultiHit-1.2.0 --output <临时目录>` 重新生成一份即可。
 
 > 版本号与面板提示词**只在 `manifest.json` 里维护**：插件启动时读取自己包内的清单，把
-> `version` 拼到面板标题后面（显示为「多重打击 v1.1.0」），`description` 直接当作面板上的
+> `version` 拼到面板标题后面（显示为「多重打击 v1.2.0」），`description` 直接当作面板上的
 > 提示词。改这两项不需要重新编译。
 
 ---
 
 ## 从源码构建
 
-源码是 Anomaly 主仓库里的一个内建插件靶标（`plugins/MultiHitMini/`），依赖宿主的 SDK 与
-`anomaly_add_plugin` 构建助手，所以需要先取到 [Anomaly](https://github.com/AnomalyNTE) 主仓库：
+本插件依赖宿主的 SDK 与 `anomaly_add_plugin` 构建助手，所以要先取到宿主的源码：
 
-```powershell
-cmake --preset windows-vs2022
-cmake --build --preset windows-relwithdebinfo --target anomaly_builtin_multi_hit_mini --parallel
+- 宿主仓库：[**AnomalyNTE/Anomaly**](https://github.com/AnomalyNTE/Anomaly)
+- 插件模板：[AnomalyNTE/Anomaly-Plugin-Template](https://github.com/AnomalyNTE/Anomaly-Plugin-Template)
+
+**1. 把 `plugin.cpp` 与 `manifest.json` 放进宿主源码树**，例如 `plugins/MultiHitMini/`。
+
+**2. 在宿主的 `CMakeLists.txt` 末尾加一个 target**（`anomaly_add_plugin` 由宿主提供）：
+
+```cmake
+anomaly_add_plugin(anomaly_multi_hit
+    SOURCES  "${CMAKE_CURRENT_SOURCE_DIR}/plugins/MultiHitMini/plugin.cpp"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/plugins/MultiHitMini/manifest.json"
+    PACKAGE_NAME MultiHit
+    OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/plugins/MultiHit")
+target_compile_options(anomaly_multi_hit PRIVATE /utf-8)
+# ⚠️ 必须带 NOMINMAX：<windows.h> 的 max 宏会把 std::max(...) 展开成非法记号（C2589）
+target_compile_definitions(anomaly_multi_hit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 ```
 
-产物在 `.build/windows-vs2022/bin/RelWithDebInfo/builtin-plugins/MultiHitMini/`。
+**3. 配置并编译**（生成器按你本机的 VS 版本改；**先清掉全部 `*proxy*` 环境变量**，
+否则 MSBuild 会崩在 `字典中的关键字:“HTTPS_PROXY”`）：
 
-如果你想做成独立仓库，可参考
-[Anomaly 插件模板](https://github.com/AnomalyNTE/Anomaly-Plugin-Template)。
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config RelWithDebInfo --target anomaly_multi_hit
+```
 
----
+产物在 `build/bin/RelWithDebInfo/plugins/MultiHit/plugin.dll`。
+
+> 本仓库发布的 dll 就是用宿主 **3.1.2** 的源码树编出来的（SDK 仍是 ABI v1.0.0）。
+> 建议始终用**与游戏内宿主版本一致**的源码树编译 —— 旧版本的 SDK 头文件可能少字段，
+> 会出现「编译通过、运行时不生效」。
 
 ## 常见问题
 

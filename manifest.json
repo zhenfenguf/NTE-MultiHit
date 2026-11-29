@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "id": "anomaly.builtin.multi-hit-mini",
+  "id": "zhengfeng.multi-hit",
   "name": "多重打击",
   "description": "建议倍率控制在50以下，超过可能造成卡顿、被服务器踢等异象",
-  "author": "Anomaly",
+  "author": "ZhengFeng",
   "license": "AGPL-3.0-only",
   "audience": "user",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
